@@ -60,22 +60,45 @@
     return true;
   }
 
+  let recogStream = null;
+  let recogChunks = [];
+  let omniKey = "";
+
+  async function getOmniKey() {
+    if (omniKey) return omniKey;
+    const res = await fetch(HELPER + "/key");
+    if (!res.ok) throw new Error("Helper /key HTTP " + res.status);
+    omniKey = (await res.text()).trim();
+    return omniKey;
+  }
+
   function stopRecog(shouldResume) {
     if (recog) {
       try {
-        recog.onend = null;
-        recog.stop();
+        recog.onstop = null;
+        if (recog.state !== "inactive") recog.stop();
       } catch (e) {}
       recog = null;
     }
+    if (recogStream) {
+      try {
+        recogStream.getTracks().forEach((t) => t.stop());
+      } catch (e) {}
+      recogStream = null;
+    }
+    recogChunks = [];
     activeTtsId = null;
     if (shouldResume) resumeMedia();
     render();
   }
 
   async function startTtsReply(item) {
-    if (activeTtsId === item.threadId) {
-      stopRecog(true);
+    if (activeTtsId === item.threadId && recog) {
+      try {
+        if (recog.state !== "inactive") recog.stop();
+      } catch (e) {
+        stopRecog(true);
+      }
       return;
     }
     stopRecog(false);
@@ -85,54 +108,58 @@
     await pauseMedia();
     render();
 
-    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) {
-      toast("Speech API unavailable — use Quick Reply");
-      await resumeMedia();
-      activeTtsId = null;
-      activeQuickId = item.threadId;
-      render();
-      return;
-    }
-
-    const r = new SR();
-    recog = r;
-    r.lang = "en-US";
-    r.interimResults = false;
-    r.maxAlternatives = 1;
-    let sent = false;
-
-    r.onresult = async (ev) => {
-      const txt = ev.results?.[0]?.[0]?.transcript || "";
-      if (txt.trim()) {
-        sent = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recogStream = stream;
+      recogChunks = [];
+      const mr = new MediaRecorder(stream);
+      recog = mr;
+      mr.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recogChunks.push(ev.data);
+      };
+      mr.onstop = async () => {
+        const blob = new Blob(recogChunks, { type: "audio/webm" });
+        if (recogStream) {
+          recogStream.getTracks().forEach((t) => t.stop());
+          recogStream = null;
+        }
+        recog = null;
+        recogChunks = [];
         try {
-          await sendReply(item.threadId, txt, "tts");
+          toast("Transcribing via COMBO-STT-FREE...");
+          const key = await getOmniKey();
+          const fd = new FormData();
+          fd.append("file", blob, "dictation.webm");
+          fd.append("model", "COMBO-STT-FREE");
+          const sttRes = await fetch("http://127.0.0.1:20128/v1/audio/transcriptions", {
+            method: "POST",
+            headers: { Authorization: "Bearer " + key },
+            body: fd,
+          });
+          if (!sttRes.ok) {
+            const errTxt = await sttRes.text();
+            throw new Error("STT HTTP " + sttRes.status + ": " + errTxt.slice(0, 120));
+          }
+          const data = await sttRes.json();
+          const txt = (data.text || "").trim();
+          if (!txt) {
+            toast("No speech detected");
+          } else {
+            await sendReply(item.threadId, txt, "tts");
+            open = false;
+          }
         } catch (e) {
-          toast("Reply error: " + e.message);
+          toast("STT failed: " + e.message);
         } finally {
           await resumeMedia();
           activeTtsId = null;
-          open = false;
           render();
         }
-      }
-    };
-    r.onerror = async () => {
-      if (!sent) await resumeMedia();
-      activeTtsId = null;
-      render();
-    };
-    r.onend = async () => {
-      if (!sent) await resumeMedia();
-      recog = null;
-      activeTtsId = null;
-      render();
-    };
-    try {
-      r.start();
-      toast("Listening... media paused");
+      };
+      mr.start();
+      toast("Recording... media paused (click Stop & Send)");
     } catch (e) {
+      toast("Mic error: " + e.message);
       await resumeMedia();
       activeTtsId = null;
       render();
